@@ -297,3 +297,35 @@ class OrchestrationTests(unittest.TestCase):
                 orchestration.require_test_jobs(name, 1)
             with patch.object(orchestration, "jobs_for", return_value=jobs | {next(iter(jobs)): "skipped"}), self.assertRaisesRegex(ValueError, "every required"):
                 orchestration.require_test_jobs(name, 1)
+
+    def test_main_can_complete_older_state_after_manual_pin_advance(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = fixture_root(temp)
+            prior = {"action_tag": "v1.0.3", "upstream": PAYLOAD}
+            manual_payload = PAYLOAD | {"tag": "v0.13.0", "source_sha": "c" * 40}
+            manually_updated = CURRENT | {"checker_version": manual_payload["tag"], "upstream_commit": manual_payload["source_sha"]}
+            (root / "upstream-lock.json").write_text(json.dumps(manually_updated))
+            (root / "image-lock.json").write_text(json.dumps(sync.image_pins(manual_payload)))
+            (root / "distribution-release.json").write_text(json.dumps(prior))
+            self.assertIsNone(sync.current_state(root, manual_payload)["action_tag"])
+            upcoming = PAYLOAD | {"tag": "v0.14.0", "source_sha": "d" * 40}
+            with patch.object(orchestration, "ROOT", root), patch.object(orchestration, "event_payload", return_value=upcoming), \
+                    patch.object(orchestration, "verify_public"), patch.object(orchestration, "refresh", return_value="base"), \
+                    patch.object(orchestration, "git_write"), patch.object(orchestration, "historical_state", side_effect=[None, prior]), \
+                    patch.object(orchestration, "finish") as finish, \
+                    patch.object(orchestration, "prepare_commit", return_value=("branch", "head", "v1.0.5")), \
+                    patch.object(orchestration, "trigger", return_value=1), patch.object(orchestration, "wait_green"), \
+                    patch.object(orchestration, "promote") as promote:
+                orchestration.main()
+            self.assertEqual([prior, {"action_tag": "v1.0.5", "upstream": upcoming}], [c.args[0] for c in finish.call_args_list])
+            promote.assert_called_once_with("base", "head", "v1.0.5")
+
+    def test_historical_release_never_relabels_latest(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = fixture_root(temp)
+            state = {"action_tag": "v1.0.3", "upstream": OLD_PAYLOAD}
+            with patch.object(orchestration, "ROOT", root), patch.object(orchestration, "tag_commit", return_value="head"), \
+                    patch.object(orchestration, "ensure_image", return_value="sha256:" + "a" * 64), \
+                    patch.object(orchestration, "git", return_value="v1.0.4\nv1.0.3"), patch.object(orchestration, "release") as release:
+                orchestration.finish(state)
+            self.assertFalse(release.call_args.kwargs["latest"])

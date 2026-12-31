@@ -1,5 +1,6 @@
 """Release the exact verified and tested generated downstream commit; dispatch is repeatable."""
 import json
+from http.client import HTTPException
 import os
 import re
 from pathlib import Path
@@ -245,11 +246,11 @@ def marketplace_status(tag):
             if len(content) > 4 * 1024 * 1024:
                 return None
         return parse_marketplace(content.decode("utf-8"), tag)
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, HTTPException, ValueError, KeyError, TypeError):
         return None
 
 
-def release(tag, payload, commit, digest):
+def release(tag, payload, commit, digest, latest):
     marker = f"<!-- lucash-release-sync:{payload['source_sha']}:{commit}:{digest} -->"
     tags = output("gh", "api", "--paginate", f"repos/{REPOSITORY}/releases?per_page=100", "--jq", ".[].tag_name").splitlines()
     if tag in tags:
@@ -261,7 +262,8 @@ def release(tag, payload, commit, digest):
         notes = (f"Pins Lucash {payload['tag']} with verified native archive digests.\n\n"
                  f"The tested and attested OCI image is `{IMAGE}@{digest}`.\n\n"
                  "GitHub Marketplace publication checkbox is a separate UI operation if the listing does not update automatically.\n\n" + marker)
-        run("gh", "release", "create", tag, "--repo", REPOSITORY, "--verify-tag", "--title", tag, "--notes", notes)
+        flags = [] if latest else ["--latest=false"]
+        run("gh", "release", "create", tag, "--repo", REPOSITORY, "--verify-tag", "--title", tag, "--notes", notes, *flags)
     summary = f"GitHub release: https://github.com/{REPOSITORY}/releases/tag/{tag}\n"
     listed = marketplace_status(tag)
     if listed is True:
@@ -280,7 +282,9 @@ def finish(state):
     tag = state["action_tag"]
     commit = tag_commit(tag, state)
     digest = ensure_image(tag, commit)
-    release(tag, state["upstream"], commit, digest)
+    current = json.loads((ROOT / "upstream-lock.json").read_text())["checker_version"]
+    latest_tag = max((t for t in git("tag", "--list", "v*").splitlines() if SEMVER.fullmatch(t)), key=version)
+    release(tag, state["upstream"], commit, digest, latest=(tag == latest_tag and current == state["upstream"]["tag"]))
 
 
 def main():
@@ -304,7 +308,10 @@ def main():
         if prior_file.exists():
             prior = json.loads(prior_file.read_text())
             prior_payload = validate(prior["upstream"])
-            if current_state(ROOT, prior_payload) != prior or historical_state(prior_payload) != prior:
+            lock_version = version(json.loads((ROOT / "upstream-lock.json").read_text())["checker_version"])
+            prior_version = version(prior_payload["tag"])
+            if (prior_version > lock_version or historical_state(prior_payload) != prior
+                    or (prior_version == lock_version and current_state(ROOT, prior_payload) != prior)):
                 raise ValueError("Previous current release state cannot be resumed safely")
             # Complete any previously promoted release before advancing to the
             # next checker; already published releases are idempotent checks.

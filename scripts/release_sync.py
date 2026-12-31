@@ -113,9 +113,16 @@ def current_state(root, payload):
     if not state.exists():
         return {"action_tag": None, "upstream": payload}  # manually published existing checker
     value = json.loads(state.read_text())
-    if set(value) != {"action_tag", "upstream"} or value["upstream"] != payload:
+    if set(value) != {"action_tag", "upstream"}:
         raise ValueError("Existing downstream release state does not match exact dispatch")
     version(value["action_tag"])
+    prior = validate(value["upstream"])
+    if version(prior["tag"]) < current:
+        # A maintainer manually advanced the pins; do not invent its action tag.
+        # The earlier immutable tag can still be resumed independently.
+        return {"action_tag": None, "upstream": payload}
+    if prior != payload:
+        raise ValueError("Existing downstream release state does not match exact dispatch")
     return value
 
 
