@@ -29,6 +29,9 @@ inputs:
   level:
     description: Type-checking floor (basic, strict, strong); only raise this deliberately.
     default: basic
+  image:
+    description: Optional immutable Debian Linux CI image (ghcr.io/lucash-org/lucash-audit-action@sha256:...).
+    default: ''
 outputs:
   binary:
     description: Path to the installed lsc executable.
@@ -38,6 +41,7 @@ runs:
   steps:
   - id: audit
     name: Audit Git-tracked shell scripts
+    if: ${{ inputs.image == '' }}
     uses: lucash-org/lucash/lucash/github-action@48895cbbc71652c8f7d4c3e40a4b93eda864f19e
     with:
       version: ${{ inputs.version }}
@@ -47,3 +51,16 @@ runs:
       verify: ${{ inputs.verify }}
       shellcheck: ${{ inputs.shellcheck }}
       level: ${{ inputs.level }}
+  - name: Audit with prebuilt Linux image
+    if: ${{ inputs.image != '' }}
+    shell: bash
+    env:
+      AUDIT_IMAGE: ${{ inputs.image }}
+      LSC_VERSION: ${{ inputs.version }}
+      LSC_PATH: ${{ inputs.lsc-path }}
+      AUDIT_EXCLUDE: ${{ inputs.exclude }}
+      AUDIT_DIRECTORY: ${{ inputs.working-directory }}
+      AUDIT_VERIFY: ${{ inputs.verify }}
+      AUDIT_SHELLCHECK: ${{ inputs.shellcheck }}
+      AUDIT_LEVEL: ${{ inputs.level }}
+    run: python3 -B "$GITHUB_ACTION_PATH/scripts/run_image.py"

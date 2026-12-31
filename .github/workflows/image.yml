@@ -1,0 +1,141 @@
+name: Prebuilt Linux CI image
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify upstream artifacts and prepare pinned source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/prepare_image.py
+      - name: Build actual candidate
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: docker build --platform "linux/$ARCH" --tag "lucash-ci:$ARCH" .
+      - name: Verify actual candidate
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          test "$(docker image inspect "lucash-ci:$ARCH" --format '{{.Architecture}}')" = "$ARCH"
+          docker image inspect "lucash-ci:$ARCH" --format 'Image bytes {{.Size}}'
+          python3 -B scripts/smoke_image.py "lucash-ci:$ARCH"
+      - name: Save exact tested image
+        if: github.ref_type == 'tag' && github.ref_protected
+        env:
+          ARCH: ${{ matrix.arch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker save "lucash-ci:$ARCH" | gzip -1 > "lucash-ci-$ARCH.tar.gz"
+          sha256sum "lucash-ci-$ARCH.tar.gz" > "lucash-ci-$ARCH.sha256"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: github.ref_type == 'tag' && github.ref_protected
+        with:
+          name: lucash-ci-${{ matrix.arch }}
+          path: |
+            lucash-ci-${{ matrix.arch }}.tar.gz
+            lucash-ci-${{ matrix.arch }}.sha256
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+  publish:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected && github.repository == 'lucash-org/lucash-audit-action'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    concurrency:
+      group: ci-image-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: lucash-ci-*
+          merge-multiple: true
+      - name: Stage tested image manifest without rebuilding
+        id: stage
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          image=ghcr.io/lucash-org/lucash-audit-action
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if docker buildx imagetools inspect "$image:$VERSION" >manifest.txt 2>manifest-error.txt; then
+            echo 'Release image tag already exists; refusing overwrite' >&2
+            exit 1
+          fi
+          if ! grep -Eiq 'manifest unknown|not found' manifest-error.txt; then
+            cat manifest-error.txt >&2
+            exit 1
+          fi
+          refs=()
+          for arch in amd64 arm64; do
+            sha256sum --check "lucash-ci-$arch.sha256"
+            docker load --input "lucash-ci-$arch.tar.gz"
+            test "$(docker image inspect "lucash-ci:$arch" --format '{{.Architecture}}')" = "$arch"
+            stage="$image:$VERSION-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$arch"
+            docker tag "lucash-ci:$arch" "$stage"
+            docker push "$stage"
+            digest=$(docker buildx imagetools inspect "$stage" --format '{{json .Manifest.Digest}}' | tr -d '"')
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+            refs+=("$image@$digest")
+          done
+          stage="$image:$VERSION-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-tested"
+          docker buildx imagetools create --tag "$stage" "${refs[@]}"
+          digest=$(docker buildx imagetools inspect "$stage" --format '{{json .Manifest.Digest}}' | tr -d '"')
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+      - name: Attest tested manifest before release tag promotion
+        uses: actions/attest-build-provenance@43d14bc2b83dec42d39ecae14e916627a18bb661 # v3
+        with:
+          subject-name: ghcr.io/lucash-org/lucash-audit-action
+          subject-digest: ${{ steps.stage.outputs.digest }}
+          push-to-registry: true
+      - name: Publish attested immutable release image
+        env:
+          VERSION: ${{ github.ref_name }}
+          DIGEST: ${{ steps.stage.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          image=ghcr.io/lucash-org/lucash-audit-action
+          if docker buildx imagetools inspect "$image:$VERSION" >manifest.txt 2>manifest-error.txt; then
+            echo 'Release image tag already exists; refusing overwrite' >&2
+            exit 1
+          fi
+          grep -Eiq 'manifest unknown|not found' manifest-error.txt
+          docker buildx imagetools create --tag "$image:$VERSION" "$image@$DIGEST"
+          observed=$(docker buildx imagetools inspect "$image:$VERSION" --format '{{json .Manifest.Digest}}' | tr -d '"')
+          test "$observed" = "$DIGEST"
+          printf 'Consumer immutable image: %s@%s\n' "$image" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+      - name: End registry login
+        if: always()
+        run: docker logout ghcr.io
