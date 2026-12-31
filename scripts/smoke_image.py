@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import time
 
-from run_image import ROOT, docker_args, verify_labels
+from run_image import ROOT, run_isolated, verify_labels
 
 
 def smoke(image):
@@ -30,7 +30,7 @@ def smoke(image):
 
         def check(case, code, findings=(), options=env):
             start = time.monotonic()
-            result = subprocess.run(docker_args(image, root, options), text=True, capture_output=True, timeout=120)
+            result = run_isolated(image, root, options, capture_output=True)
             elapsed = time.monotonic() - start
             output = result.stdout + result.stderr
             if result.returncode != code or any(f not in output for f in findings) or (root / "marker").exists():

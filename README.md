@@ -60,6 +60,9 @@ Tracked generated files are not excluded by default; any file header can be supp
 Native mode remains the default. To use a published image instead, pin the actual digest from a tested release's **Prebuilt Linux CI image** workflow summary:
 
 ```yaml
+- uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+  with:
+    persist-credentials: false
 - uses: lucash-org/lucash-audit-action@<reviewed-action-release>
   with:
     image: ghcr.io/lucash-org/lucash-audit-action@sha256:<verified-manifest-digest>
@@ -70,7 +73,7 @@ Native mode remains the default. To use a published image instead, pin the actua
       vendor/generated/**
 ```
 
-This is illustrative until a tested image release is published; substitute real release and digest, never a floating tag. Debian slim includes Lucash's pinned native Linux `lsc`, Python, Git, CA certificates, ShellCheck and Z3 on amd64 and arm64. This repository is MIT-licensed; bundled Debian packages retain their individual licenses and copyright notices. The image does not force ShellCheck or verification on: toggle each as desired. Image mode is Linux Docker only (macOS uses native mode), requires a regular Git checkout, and rejects source mode, version mismatches and `lsc-path`. It pulls before running a read-only, no-network, capability-dropped container as the runner UID/GID, with only the selected checkout bind-mounted and explicit audit settings passed in. Do not include sensitive files in the checkout or use a privileged or secret-bearing PR workflow. The container does not execute discovered scripts. Warm image startup avoids installation; cold pulls may cost more than native execution, especially with Z3 included.
+This is illustrative until a tested image release is published; substitute real release and digest, never a floating tag. Before selecting the digest, independently verify provenance with `gh attestation verify oci://ghcr.io/lucash-org/lucash-audit-action@sha256:<verified-manifest-digest> --repo lucash-org/lucash-audit-action --signer-workflow lucash-org/lucash-audit-action/.github/workflows/image.yml --deny-self-hosted-runners`; image mode itself pins the digest and checks its locked version/revision labels. Debian slim includes Lucash's pinned native Linux `lsc`, Python, Git, CA certificates, ShellCheck and Z3 on amd64 and arm64. This repository is MIT-licensed; bundled Debian packages retain their individual licenses and copyright notices. The image does not force ShellCheck or verification on: toggle each as desired. Image mode is Linux Docker only (macOS uses native mode), requires a regular Git checkout root (not a linked worktree), and rejects source mode, version mismatches and `lsc-path`. It pulls before running a read-only, no-network, capability-dropped container as the runner UID/GID, with only the selected checkout bind-mounted and explicit audit settings passed in. It rejects local persisted HTTP extra headers and credential-bearing HTTP remote URLs, but is not a secret scanner. Do not include sensitive files in the checkout or use a privileged or secret-bearing PR workflow. The container does not execute discovered scripts. Warm image startup avoids installation; cold pulls may cost more than native execution, especially with Z3 included.
 
 ## Maintenance
 
@@ -106,4 +109,4 @@ docker build --platform linux/arm64 -t lucash-ci:test .
 python3 -B scripts/smoke_image.py lucash-ci:test
 ```
 
-The image builds on both native architecture runners in CI. A protected semver release tag can publish the exact tested architecture artifacts, attest their combined manifest and promote its digest to the release tag without rebuilding. No PR publishes. The first GHCR package starts private even if this repository is public; a maintainer must explicitly set this specific package to public and verify anonymous pulls of both platform manifests before documenting or pinning its digest in consumers. Never overwrite the release image tag; consumers should use the immutable manifest digest.
+The image builds on both native architecture runners in CI. Before enabling publishing, restrict creation of `v*` tags to the approved release owner/bot and block updates/deletions via repository rules. A protected semver release tag can publish the exact tested architecture artifacts, attest their combined manifest and promote its digest to the release tag without rebuilding. No PR publishes. The first GHCR package starts private even if this repository is public; a maintainer must explicitly set this specific package to public and verify anonymous pulls of both platform manifests before documenting or pinning its digest in consumers. Never overwrite the release image tag; consumers should use the immutable manifest digest.
