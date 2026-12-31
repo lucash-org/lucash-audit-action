@@ -15,7 +15,7 @@ jobs:
   sync:
     if: github.repository == 'lucash-org/lucash-audit-action' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 110
+    timeout-minutes: 160
     permissions:
       contents: write
       actions: write

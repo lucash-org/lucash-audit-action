@@ -6,9 +6,10 @@ from pathlib import Path
 import subprocess
 import tempfile
 import time
+from urllib.request import Request, urlopen
 
 from release_sync import (ROOT, PIN_FILES, current_state, fetch_source, next_patch,
-                          output, run, update, validate, verify_public)
+                          output, run, update, validate, verify_public, version, SEMVER)
 
 REPOSITORY = "lucash-org/lucash-audit-action"
 IMAGE = "ghcr.io/" + REPOSITORY
@@ -51,7 +52,7 @@ def remote_branch(branch):
 
 
 def prepare_commit(payload, base, temporary):
-    branch = f"automation/lucash-release-{payload['tag']}"
+    branch = f"automation/lucash-release-{payload['tag']}-{base}"
     existing = remote_branch(branch)
     action_tag = next_patch(git("tag", "--list", "v*").splitlines())
     source = temporary / "upstream"
@@ -83,9 +84,30 @@ def workflow_runs(workflow, ref, sha):
             and r["event"] == "workflow_dispatch"]
 
 
-def trigger(workflow, ref, sha):
+def jobs_for(run_id):
+    pages = json.loads(output("gh", "api", f"repos/{REPOSITORY}/actions/runs/{run_id}/jobs", "--paginate", "--slurp"))
+    return {job["name"]: job["conclusion"] for page in pages for job in page["jobs"]}
+
+
+def published_job(run_id):
+    return jobs_for(run_id).get("publish") == "success"
+
+
+def require_test_jobs(workflow, run_id):
+    required = {
+        "ci.yml": {"metadata", "binary-smoke (ubuntu-24.04)", "binary-smoke (ubuntu-24.04-arm)",
+                   "binary-smoke (macos-26-intel)", "binary-smoke (macos-26)"},
+        "image.yml": {"build (ubuntu-24.04, amd64)", "build (ubuntu-24.04-arm, arm64)"},
+    }[workflow]
+    observed = jobs_for(run_id)
+    if any(observed.get(name) != "success" for name in required):
+        raise ValueError(f"{workflow} reports green but did not pass every required exact-head test job")
+
+
+def trigger(workflow, ref, sha, require_publish=False):
     runs = workflow_runs(workflow, ref, sha)
-    good = next((r for r in runs if r["status"] == "completed" and r["conclusion"] == "success"), None)
+    good = next((r for r in runs if r["status"] == "completed" and r["conclusion"] == "success"
+                 and (not require_publish or published_job(r["id"]))), None)
     pending = next((r for r in runs if r["status"] != "completed"), None)
     if good or pending:
         return (good or pending)["id"]
@@ -111,6 +133,7 @@ def wait_green(ids, sha, ref):
             if actual["status"] == "completed":
                 if actual["conclusion"] != "success":
                     raise RuntimeError(f"{workflow} failed on exact candidate: {actual['html_url']}")
+                require_test_jobs(workflow, run_id)
                 print(f"{workflow} green on {sha}: {actual['html_url']}", flush=True)
                 del pending[workflow]
         if pending:
@@ -136,20 +159,35 @@ def tag_commit(tag, state):
     recorded = json.loads(git("show", f"{commit}:distribution-release.json"))
     if recorded != state:
         raise ValueError("Release tag does not contain expected immutable state")
-    # If main moved forward, only retry the existing release while it remains
-    # the current checker, and only if its tag is an ancestor of main.
+    # Historicals may finish publication without moving main backward; the
+    # existing tag must still be an ancestor of current main.
     git_write("merge-base", "--is-ancestor", commit, "refs/remotes/origin/main")
     return commit
+
+
+def historical_state(payload):
+    """Find exact immutable prior promotion, never retag an older checker."""
+    matches = []
+    for tag in sorted((t for t in git("tag", "--list", "v*").splitlines()
+                       if SEMVER.fullmatch(t)), key=version, reverse=True):
+        ref = f"refs/tags/{tag}:distribution-release.json"
+        exists = subprocess.run(["git", "cat-file", "-e", ref], cwd=ROOT, capture_output=True, timeout=30)
+        if exists.returncode != 0:
+            continue
+        state = json.loads(git("show", ref))
+        if state == {"action_tag": tag, "upstream": payload}:
+            matches.append(state)
+    if len(matches) > 1:
+        raise ValueError("More than one downstream tag records this upstream release")
+    return matches[0] if matches else None
 
 
 def ensure_image(tag, commit):
     # GITHUB_TOKEN tag pushes do not start workflows. Explicit workflow_dispatch
     # is a documented exception, and runs the protected-tag publisher at this tag.
-    run_id = trigger("image.yml", tag, commit)
+    run_id = trigger("image.yml", tag, commit, require_publish=True)
     wait_green({"image.yml": run_id}, commit, tag)
-    jobs = json.loads(output("gh", "api", f"repos/{REPOSITORY}/actions/runs/{run_id}/jobs", "--paginate", "--slurp"))
-    if not any(job["name"] == "publish" and job["conclusion"] == "success"
-               for page in jobs for job in page["jobs"]):
+    if not published_job(run_id):
         raise ValueError("Image workflow passed without an actual successful protected-tag publish job")
     # The publisher writes only after promotion verifies the exact manifest.
     # This runner has never logged in to GHCR: public anonymous resolution is a
@@ -181,6 +219,36 @@ def ensure_image(tag, commit):
     return digest
 
 
+MARKETPLACE = "https://github.com/marketplace/actions/lucash-shell-static-analysis"
+
+
+def parse_marketplace(html, tag):
+    # Best-effort public page data, not a supported mutation or API contract.
+    match = re.search(r'<script type="application/json" data-target="react-app\.embeddedData">(.*?)</script>', html, re.S)
+    if not match:
+        return None
+    page = json.loads(match[1])["payload"]
+    repo = page["repository"]
+    if f'{repo["owner"]}/{repo["name"]}' != REPOSITORY:
+        return None
+    return any(item["tagName"] == tag and item["isPrerelease"] is False for item in page["releaseData"]["releases"])
+
+
+def marketplace_status(tag):
+    # Read anonymously and never send GH_TOKEN to a webpage. Listing data can
+    # lag behind release creation; only exact observed published versions count.
+    try:
+        with urlopen(Request(MARKETPLACE, headers={"User-Agent": "Lucash release verification"}), timeout=15) as response:
+            if response.geturl() != MARKETPLACE:
+                return None
+            content = response.read(4 * 1024 * 1024 + 1)
+            if len(content) > 4 * 1024 * 1024:
+                return None
+        return parse_marketplace(content.decode("utf-8"), tag)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 def release(tag, payload, commit, digest):
     marker = f"<!-- lucash-release-sync:{payload['source_sha']}:{commit}:{digest} -->"
     tags = output("gh", "api", "--paginate", f"repos/{REPOSITORY}/releases?per_page=100", "--jq", ".[].tag_name").splitlines()
@@ -195,11 +263,24 @@ def release(tag, payload, commit, digest):
                  "GitHub Marketplace publication checkbox is a separate UI operation if the listing does not update automatically.\n\n" + marker)
         run("gh", "release", "create", tag, "--repo", REPOSITORY, "--verify-tag", "--title", tag, "--notes", notes)
     summary = f"GitHub release: https://github.com/{REPOSITORY}/releases/tag/{tag}\n"
-    summary += "Verify Marketplace listing version separately; the public Releases API has no Marketplace-publish flag.\n"
+    listed = marketplace_status(tag)
+    if listed is True:
+        summary += f"Verified exact public Marketplace listing version: {tag} ({MARKETPLACE})\n"
+    else:
+        summary += (f"Marketplace listing version {tag} was not confirmed. The supported Releases API has no Marketplace-publish flag; "
+                    f"check the listing ({MARKETPLACE}) and select the Marketplace checkbox on this release if needed.\n")
+        print(f"::warning::Marketplace version {tag} not yet verified; verify release UI separately.", flush=True)
     print(summary, flush=True)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as handle:
             handle.write(summary)
+
+
+def finish(state):
+    tag = state["action_tag"]
+    commit = tag_commit(tag, state)
+    digest = ensure_image(tag, commit)
+    release(tag, state["upstream"], commit, digest)
 
 
 def main():
@@ -209,20 +290,32 @@ def main():
         verify_public(payload, temporary)
         base = refresh()
         git_write("switch", "--detach", base)
+        old_tag = historical_state(payload)
+        if old_tag:
+            finish(old_tag)
+            return  # no pin rollback, even after newer releases
         state = current_state(ROOT, payload)
-        if state and state["action_tag"] is None:
-            print("Upstream checker already pinned by manual release; nothing to change.", flush=True)
-            return
         if state:
-            tag = state["action_tag"]
-            commit = tag_commit(tag, state)
-        else:
-            branch, commit, tag = prepare_commit(payload, base, temporary)
-            ids = {workflow: trigger(workflow, branch, commit) for workflow in WORKFLOWS}
-            wait_green(ids, commit, branch)
-            promote(base, commit, tag)
-        digest = ensure_image(tag, commit)
-        release(tag, payload, commit, digest)
+            if state["action_tag"] is None:
+                print("Upstream checker already pinned by manual release; nothing to change.", flush=True)
+                return
+            raise ValueError("Current release state has no matching immutable tag")
+        prior_file = ROOT / "distribution-release.json"
+        if prior_file.exists():
+            prior = json.loads(prior_file.read_text())
+            prior_payload = validate(prior["upstream"])
+            if current_state(ROOT, prior_payload) != prior or historical_state(prior_payload) != prior:
+                raise ValueError("Previous current release state cannot be resumed safely")
+            # Complete any previously promoted release before advancing to the
+            # next checker; already published releases are idempotent checks.
+            finish(prior)
+            if refresh() != base:
+                raise RuntimeError("Main changed while completing prior release")
+        branch, commit, tag = prepare_commit(payload, base, temporary)
+        ids = {workflow: trigger(workflow, branch, commit) for workflow in WORKFLOWS}
+        wait_green(ids, commit, branch)
+        promote(base, commit, tag)
+        finish({"action_tag": tag, "upstream": payload})
 
 
 if __name__ == "__main__":

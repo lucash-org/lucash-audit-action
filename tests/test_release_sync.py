@@ -17,8 +17,13 @@ import release_sync as sync
 import orchestrate_release as orchestration
 from prepare_image import load_pins
 
-CURRENT = json.loads((ROOT / "upstream-lock.json").read_text())
-IMAGE = json.loads((ROOT / "image-lock.json").read_text())
+# Explicit fixture pins must not depend on the real wrapper's current version;
+# otherwise a successful version bump breaks this test suite on the candidate.
+LIVE = json.loads((ROOT / "upstream-lock.json").read_text())
+CURRENT = {"checker_version": "v0.11.0", "upstream_commit": "a" * 40,
+           "preview": False, "upstream_metadata_sha256": "d" * 64}
+IMAGE = {"checker_version": CURRENT["checker_version"],
+         "archives": {"amd64": "e" * 64, "arm64": "f" * 64}}
 PAYLOAD = {"tag": "v0.12.0", "source_sha": "b" * 40,
            "sha256": {target: hashlib.sha256(target.encode()).hexdigest() for target in sync.TARGETS}}
 OLD_PAYLOAD = {"tag": CURRENT["checker_version"], "source_sha": CURRENT["upstream_commit"],
@@ -32,6 +37,10 @@ def fixture_root(folder):
     root.mkdir()
     for name in sync.PIN_FILES[:-1]:
         shutil.copy2(ROOT / name, root / name)
+    (root / "upstream-lock.json").write_text(json.dumps(CURRENT))
+    (root / "image-lock.json").write_text(json.dumps(IMAGE))
+    dockerfile = root / "Dockerfile"
+    dockerfile.write_text(sync.dockerfile_update(dockerfile.read_text(), LIVE, OLD_PAYLOAD))
     return root
 
 
@@ -84,7 +93,7 @@ class ManifestTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "downgrade"):
                 sync.current_state(root, OLD_PAYLOAD | {"tag": "v0.10.0"})
             with self.assertRaisesRegex(ValueError, "incompatible"):
-                sync.current_state(root, OLD_PAYLOAD | {"source_sha": "a" * 40})
+                sync.current_state(root, OLD_PAYLOAD | {"source_sha": "c" * 40})
             expected = {"action_tag": "v1.0.3", "upstream": OLD_PAYLOAD}
             (root / "distribution-release.json").write_text(json.dumps(expected))
             self.assertEqual(expected, sync.current_state(root, OLD_PAYLOAD))
@@ -174,7 +183,7 @@ class OrchestrationTests(unittest.TestCase):
 
     def test_image_publish_must_run(self):
         with patch.object(orchestration, "trigger", return_value=5), patch.object(orchestration, "wait_green"), \
-                patch.object(orchestration, "output", return_value=json.dumps([{"jobs": [{"name": "publish", "conclusion": "skipped"}]}])), \
+                patch.object(orchestration, "published_job", return_value=False), \
                 self.assertRaisesRegex(ValueError, "publish job"):
             orchestration.ensure_image("v1.0.3", "head")
 
@@ -188,14 +197,16 @@ class OrchestrationTests(unittest.TestCase):
                 destination = Path(args[args.index("--dir") + 1])
                 (destination / "image-release.json").write_text(json.dumps({"tag": tag, "source_sha": commit, "digest": digest}))
         with patch.object(orchestration, "trigger", return_value=5), patch.object(orchestration, "wait_green"), \
-                patch.object(orchestration, "output", side_effect=list(map(json.dumps, [jobs, digest, index]))), \
+                patch.object(orchestration, "published_job", return_value=True), \
+                patch.object(orchestration, "output", side_effect=list(map(json.dumps, [digest, index]))), \
                 patch.object(orchestration, "run", side_effect=call) as commands:
             self.assertEqual(digest, orchestration.ensure_image(tag, commit))
         self.assertEqual(("gh", "attestation", "verify"), commands.call_args_list[-1].args[:3])
         self.assertIn(commit, commands.call_args_list[-1].args)
         self.assertIn("refs/tags/v1.0.3", commands.call_args_list[-1].args)
         with patch.object(orchestration, "trigger", return_value=5), patch.object(orchestration, "wait_green"), \
-                patch.object(orchestration, "output", side_effect=list(map(json.dumps, [jobs, digest, {"manifests": index["manifests"][:1]}]))), \
+                patch.object(orchestration, "published_job", return_value=True), \
+                patch.object(orchestration, "output", side_effect=list(map(json.dumps, [digest, {"manifests": index["manifests"][:1]}]))), \
                 patch.object(orchestration, "run") as commands, self.assertRaisesRegex(ValueError, "both tested"):
             orchestration.ensure_image(tag, commit)
         commands.assert_not_called()
@@ -254,3 +265,35 @@ class OrchestrationTests(unittest.TestCase):
                 self.assertEqual(commit, git(remote, "rev-parse", "refs/heads/main"))
                 self.assertEqual(commit, git(remote, "rev-parse", f"refs/tags/{tag}"))
                 self.assertEqual(commit, orchestration.tag_commit(tag, {"action_tag": tag, "upstream": payload}))
+                self.assertEqual({"action_tag": tag, "upstream": payload}, orchestration.historical_state(payload))
+                self.assertIsNone(orchestration.historical_state(payload | {"source_sha": "a" * 40}))
+
+    def test_tag_retry_rejects_green_but_skipped_publish(self):
+        stale = {"id": 1, "status": "completed", "conclusion": "success"}
+        new = {"id": 2, "status": "queued", "conclusion": None}
+        with patch.object(orchestration, "workflow_runs", side_effect=[[stale], [new, stale]]), \
+                patch.object(orchestration, "published_job", return_value=False), patch.object(orchestration, "run") as run:
+            self.assertEqual(2, orchestration.trigger("image.yml", "v1.0.3", "head", require_publish=True))
+        run.assert_called_once_with("gh", "workflow", "run", "image.yml", "--repo", orchestration.REPOSITORY, "--ref", "v1.0.3")
+
+    def test_public_marketplace_page_release_identity(self):
+        listing = {"payload": {"repository": {"owner": "lucash-org", "name": "lucash-audit-action"},
+                               "releaseData": {"releases": [{"tagName": "v1.0.3", "isPrerelease": False}]}}}
+        def html(value):
+            return '<script type="application/json" data-target="react-app.embeddedData">' + json.dumps(value) + '</script> content v9.9.9'
+        self.assertTrue(orchestration.parse_marketplace(html(listing), "v1.0.3"))
+        self.assertFalse(orchestration.parse_marketplace(html(listing), "v9.9.9"))
+        self.assertIsNone(orchestration.parse_marketplace("No release data", "v1.0.3"))
+        listing["payload"]["repository"]["owner"] = "other"
+        self.assertIsNone(orchestration.parse_marketplace(html(listing), "v1.0.3"))
+
+    def test_green_run_requires_every_observed_native_and_image_job(self):
+        native = {"metadata": "success", "binary-smoke (ubuntu-24.04)": "success",
+                  "binary-smoke (ubuntu-24.04-arm)": "success", "binary-smoke (macos-26-intel)": "success",
+                  "binary-smoke (macos-26)": "success"}
+        images = {"build (ubuntu-24.04, amd64)": "success", "build (ubuntu-24.04-arm, arm64)": "success", "publish": "skipped"}
+        for name, jobs in (("ci.yml", native), ("image.yml", images)):
+            with patch.object(orchestration, "jobs_for", return_value=jobs):
+                orchestration.require_test_jobs(name, 1)
+            with patch.object(orchestration, "jobs_for", return_value=jobs | {next(iter(jobs)): "skipped"}), self.assertRaisesRegex(ValueError, "every required"):
+                orchestration.require_test_jobs(name, 1)
