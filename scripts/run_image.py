@@ -43,6 +43,8 @@ def config_matches(root, regexp, names=False):
 def reject_persisted_credentials(root):
     # Do not expose ordinary actions/checkout HTTP auth or credential-backed URLs
     # in the read-only bind mount. This is not a general secret scanner.
+    if config_matches(root, r"^(include|includeif)\.", names=True):
+        raise ValueError("Image mode requires an ordinary checkout without local Git config includes; set persist-credentials: false")
     if config_matches(root, r"\.extraheader$", names=True):
         raise ValueError("Set persist-credentials: false on actions/checkout before using image mode")
     for line in config_matches(root, r"^remote\..*\.(url|pushurl)$").splitlines():
@@ -107,8 +109,13 @@ def run_isolated(image, root, env, capture_output=False):
     try:
         return subprocess.run(args, timeout=900, text=True, capture_output=capture_output)
     finally:
-        signal.signal(signal.SIGTERM, previous)
-        subprocess.run(["docker", "rm", "--force", name], capture_output=True, timeout=60)
+        previous_interrupt = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            subprocess.run(["docker", "rm", "--force", name], capture_output=True, timeout=60)
+        finally:
+            signal.signal(signal.SIGINT, previous_interrupt)
+            signal.signal(signal.SIGTERM, previous)
 
 
 def main():

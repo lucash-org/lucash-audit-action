@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import signal
 import sys
 import tempfile
 import unittest
@@ -52,6 +53,14 @@ class ImageTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "HTTP credentials"):
                 selected_root(workspace, "repo")
             subprocess.run(["git", "-C", str(root), "config", "--unset", "remote.origin.url"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "include.path", "../hidden-credentials"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "includeIf.gitdir:/tmp/.path", "../hidden-credentials"], check=True)
+            with self.assertRaisesRegex(ValueError, "config includes"):
+                selected_root(workspace, "repo")
+            subprocess.run(["git", "-C", str(root), "config", "--unset", "include.path"], check=True)
+            with self.assertRaisesRegex(ValueError, "config includes"):
+                selected_root(workspace, "repo")
+            subprocess.run(["git", "-C", str(root), "config", "--unset", "includeIf.gitdir:/tmp/.path"], check=True)
             self.assertEqual(root, selected_root(workspace, "repo"))
             (root / "symlink").symlink_to(workspace.parent)
             with self.assertRaises(ValueError):
@@ -76,6 +85,28 @@ class ImageTests(unittest.TestCase):
             name = invocation[invocation.index("--name") + 1]
             self.assertRegex(name, r"^lucash-audit-[0-9a-f]{32}$")
             self.assertEqual(["docker", "rm", "--force", name], run.call_args_list[1].args[0])
+
+    def test_sigterm_cleanup_ignores_second_cancellation(self):
+        previous = {kind: signal.getsignal(kind) for kind in (signal.SIGTERM, signal.SIGINT)}
+        names = []
+        def run(args, **kwargs):
+            if args[:2] == ["docker", "run"]:
+                names.append(args[args.index("--name") + 1])
+                signal.raise_signal(signal.SIGTERM)
+            self.assertEqual(["docker", "rm", "--force", names[0]], args)
+            self.assertEqual(signal.SIG_IGN, signal.getsignal(signal.SIGTERM))
+            self.assertEqual(signal.SIG_IGN, signal.getsignal(signal.SIGINT))
+            signal.raise_signal(signal.SIGTERM)
+            signal.raise_signal(signal.SIGINT)
+            names.append("cleaned")
+            return subprocess.CompletedProcess(args, 0)
+        with patch("run_image.subprocess.run", side_effect=run):
+            with self.assertRaises(SystemExit) as caught:
+                run_isolated(IMAGE, Path("/tmp/checkout"), ENV)
+        self.assertEqual(128 + signal.SIGTERM, caught.exception.code)
+        self.assertEqual("cleaned", names[-1])
+        for kind, handler in previous.items():
+            self.assertEqual(handler, signal.getsignal(kind))
 
     def test_image_pins_match_wrapper(self):
         version, sha, digests = load_pins()
