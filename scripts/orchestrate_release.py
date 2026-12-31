@@ -77,41 +77,62 @@ def prepare_commit(payload, base, temporary):
     return branch, commit, action_tag
 
 
+def exact_run(run_data, workflow, ref, sha):
+    return (run_data.get("head_sha") == sha and run_data.get("head_branch") == ref
+            and run_data.get("event") == "workflow_dispatch"
+            and run_data.get("path") == f".github/workflows/{workflow}"
+            and (run_data.get("repository") or {}).get("full_name") == REPOSITORY
+            and (run_data.get("head_repository") or {}).get("full_name") == REPOSITORY)
+
+
 def workflow_runs(workflow, ref, sha):
     response = json.loads(output("gh", "api", "--method", "GET",
         f"repos/{REPOSITORY}/actions/workflows/{workflow}/runs",
         "-f", f"head_sha={sha}", "-f", "event=workflow_dispatch", "-F", "per_page=100"))
-    return [r for r in response["workflow_runs"] if r["head_sha"] == sha and r["head_branch"] == ref
-            and r["event"] == "workflow_dispatch"]
+    return sorted((r for r in response["workflow_runs"] if exact_run(r, workflow, ref, sha)),
+                  key=lambda r: r["id"], reverse=True)
 
 
-def jobs_for(run_id):
-    pages = json.loads(output("gh", "api", f"repos/{REPOSITORY}/actions/runs/{run_id}/jobs", "--paginate", "--slurp"))
-    return {job["name"]: job["conclusion"] for page in pages for job in page["jobs"]}
+def jobs_for(run_id, sha=None):
+    # GitHub's default `filter=latest` reports the newest execution of each
+    # individual job, including successful jobs retained by a partial rerun.
+    pages = json.loads(output("gh", "api", f"repos/{REPOSITORY}/actions/runs/{run_id}/jobs?filter=latest",
+                              "--paginate", "--slurp"))
+    observed = {}
+    for page in pages:
+        for job in page["jobs"]:
+            if (job.get("run_id") != run_id or (sha is not None and job.get("head_sha") != sha)
+                    or job.get("status") != "completed"):
+                raise ValueError("Job identity or completion mismatch")
+            if job["name"] in observed:
+                raise ValueError("Duplicate job name; refusing ambiguous CI evidence")
+            observed[job["name"]] = job["conclusion"]
+    return observed
 
 
 def published_job(run_id):
     return jobs_for(run_id).get("publish") == "success"
 
 
-def require_test_jobs(workflow, run_id):
+def require_test_jobs(workflow, run_id, sha=None):
     required = {
         "ci.yml": {"metadata", "binary-smoke (ubuntu-24.04)", "binary-smoke (ubuntu-24.04-arm)",
                    "binary-smoke (macos-26-intel)", "binary-smoke (macos-26)"},
         "image.yml": {"build (ubuntu-24.04, amd64)", "build (ubuntu-24.04-arm, arm64)"},
     }[workflow]
-    observed = jobs_for(run_id)
+    observed = jobs_for(run_id, sha)
     if any(observed.get(name) != "success" for name in required):
         raise ValueError(f"{workflow} reports green but did not pass every required exact-head test job")
 
 
 def trigger(workflow, ref, sha, require_publish=False):
     runs = workflow_runs(workflow, ref, sha)
-    good = next((r for r in runs if r["status"] == "completed" and r["conclusion"] == "success"
-                 and (not require_publish or published_job(r["id"]))), None)
-    pending = next((r for r in runs if r["status"] != "completed"), None)
-    if good or pending:
-        return (good or pending)["id"]
+    # A previous successful run must not mask a newer failed or queued run.
+    latest = runs[0] if runs else None
+    if latest and latest["status"] != "completed":
+        return latest["id"]
+    if latest and latest["conclusion"] == "success" and (not require_publish or published_job(latest["id"])):
+        return latest["id"]
     seen = {r["id"] for r in runs}
     run("gh", "workflow", "run", workflow, "--repo", REPOSITORY, "--ref", ref)
     until = time.monotonic() + 180
@@ -129,12 +150,12 @@ def wait_green(ids, sha, ref):
     while pending and time.monotonic() < deadline:
         for workflow, run_id in list(pending.items()):
             actual = json.loads(output("gh", "api", f"repos/{REPOSITORY}/actions/runs/{run_id}"))
-            if actual["head_sha"] != sha or actual["head_branch"] != ref or actual["event"] != "workflow_dispatch":
+            if actual.get("id") != run_id or not exact_run(actual, workflow, ref, sha):
                 raise ValueError("Run identity mismatch")
             if actual["status"] == "completed":
                 if actual["conclusion"] != "success":
                     raise RuntimeError(f"{workflow} failed on exact candidate: {actual['html_url']}")
-                require_test_jobs(workflow, run_id)
+                require_test_jobs(workflow, run_id, sha)
                 print(f"{workflow} green on {sha}: {actual['html_url']}", flush=True)
                 del pending[workflow]
         if pending:

@@ -1,5 +1,6 @@
 """Local deterministic release lifecycle controls; no external mutations."""
 import hashlib
+import os
 import json
 from pathlib import Path
 import shutil
@@ -134,6 +135,85 @@ class ManifestTests(unittest.TestCase):
 
 
 class OrchestrationTests(unittest.TestCase):
+    @staticmethod
+    def run_evidence(workflow, run_id, sha, branch):
+        return {"id": run_id, "head_sha": sha, "head_branch": branch, "event": "workflow_dispatch",
+                "status": "completed", "conclusion": "success", "html_url": "https://example.invalid/run",
+                "path": f".github/workflows/{workflow}",
+                "repository": {"full_name": orchestration.REPOSITORY},
+                "head_repository": {"full_name": orchestration.REPOSITORY}}
+
+    def test_newer_failed_run_not_masked_by_old_green_run(self):
+        successful = self.run_evidence("ci.yml", 1, PAYLOAD["source_sha"], "candidate")
+        failed = successful | {"id": 2, "conclusion": "failure"}
+        retry = successful | {"id": 3, "status": "queued", "conclusion": None}
+        with patch.object(orchestration, "workflow_runs", side_effect=[[failed, successful], [retry, failed, successful]]), \
+                patch.object(orchestration, "run") as run:
+            self.assertEqual(3, orchestration.trigger("ci.yml", "candidate", PAYLOAD["source_sha"]))
+            run.assert_called_once()
+
+    def test_missing_duplicate_wrong_head_or_incomplete_job_evidence_rejected(self):
+        sha = PAYLOAD["source_sha"]
+        job = {"run_id": 1, "head_sha": sha, "status": "completed", "name": "metadata", "conclusion": "success"}
+        for jobs in ([job, job], [job | {"head_sha": "a" * 40}], [job | {"run_id": 2}],
+                     [job | {"status": "queued"}]):
+            with self.subTest(jobs=jobs), patch.object(orchestration, "output", return_value=json.dumps([{"jobs": jobs}])):
+                with self.assertRaises(ValueError):
+                    orchestration.jobs_for(1, sha)
+        with patch.object(orchestration, "output", return_value=json.dumps([{"jobs": [job]}])):
+            self.assertEqual({"metadata": "success"}, orchestration.jobs_for(1, sha))
+
+    def test_main_exact_ci_evidence_gates_promotion_and_release(self):
+        sha, branch, base, tag = "b" * 40, "candidate", "base", "v1.0.3"
+        native = ["metadata", "binary-smoke (ubuntu-24.04)", "binary-smoke (ubuntu-24.04-arm)",
+                  "binary-smoke (macos-26-intel)", "binary-smoke (macos-26)"]
+        images = ["build (ubuntu-24.04, amd64)", "build (ubuntu-24.04-arm, arm64)"]
+        for fault in (None, "wrong_workflow", "skipped_job", "wrong_job_head", "failed_run"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temp:
+                root = fixture_root(temp)
+                event = Path(temp) / "event.json"
+                event.write_text(json.dumps({"inputs": {"manifest": json.dumps(PAYLOAD)}}))
+                env = {"GITHUB_REPOSITORY": orchestration.REPOSITORY, "GITHUB_REF": "refs/heads/main",
+                       "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_EVENT_PATH": str(event)}
+                workflows = {1: "ci.yml", 2: "image.yml"}
+
+                def api(*args, **kwargs):
+                    self.assertEqual(("gh", "api"), args[:2])
+                    endpoint = args[2]
+                    self.assertIn(orchestration.REPOSITORY, endpoint)
+                    run_id = 1 if "/runs/1" in endpoint else 2
+                    if "/jobs?" in endpoint:
+                        jobs = [{"name": name, "run_id": run_id, "head_sha": sha,
+                                 "status": "completed", "conclusion": "success"}
+                                for name in (native if run_id == 1 else images)]
+                        if run_id == 2 and fault == "skipped_job":
+                            jobs[0]["conclusion"] = "skipped"
+                        if run_id == 2 and fault == "wrong_job_head":
+                            jobs[0]["head_sha"] = "a" * 40
+                        return json.dumps([{"jobs": jobs}])
+                    result = self.run_evidence(workflows[run_id], run_id, sha, branch)
+                    if run_id == 2 and fault == "wrong_workflow":
+                        result["path"] = ".github/workflows/untrusted.yml"
+                    if run_id == 2 and fault == "failed_run":
+                        result["conclusion"] = "failure"
+                    return json.dumps(result)
+
+                with patch.dict(os.environ, env), patch.object(orchestration, "ROOT", root), \
+                        patch.object(orchestration, "verify_public"), patch.object(orchestration, "refresh", return_value=base), \
+                        patch.object(orchestration, "git_write"), patch.object(orchestration, "historical_state", return_value=None), \
+                        patch.object(orchestration, "prepare_commit", return_value=(branch, sha, tag)), \
+                        patch.object(orchestration, "trigger", side_effect=[1, 2]), patch.object(orchestration, "output", side_effect=api), \
+                        patch.object(orchestration, "promote") as promote, patch.object(orchestration, "finish") as finish:
+                    if fault:
+                        with self.assertRaises((ValueError, RuntimeError)):
+                            orchestration.main()
+                        promote.assert_not_called()
+                        finish.assert_not_called()
+                    else:
+                        orchestration.main()
+                        promote.assert_called_once_with(base, sha, tag)
+                        finish.assert_called_once_with({"action_tag": tag, "upstream": PAYLOAD})
+
     def test_named_workflow_manifest_only(self):
         with tempfile.TemporaryDirectory() as temp:
             event = Path(temp) / "event.json"
@@ -150,9 +230,10 @@ class OrchestrationTests(unittest.TestCase):
                 orchestration.event_payload(env)
 
     def test_exact_head_ci_filter_and_retry(self):
-        exact = {"id": 1, "head_sha": PAYLOAD["source_sha"], "head_branch": "candidate", "event": "workflow_dispatch",
-                 "status": "completed", "conclusion": "success"}
-        wrong = [exact | {"head_sha": "a" * 40}, exact | {"head_branch": "main"}, exact | {"event": "push"}]
+        exact = self.run_evidence("ci.yml", 1, PAYLOAD["source_sha"], "candidate")
+        wrong = [exact | {"head_sha": "a" * 40}, exact | {"head_branch": "main"}, exact | {"event": "push"},
+                 exact | {"path": ".github/workflows/other.yml"},
+                 exact | {"head_repository": {"full_name": "other/repo"}}]
         with patch.object(orchestration, "output", return_value=json.dumps({"workflow_runs": wrong + [exact]})):
             self.assertEqual([exact], orchestration.workflow_runs("ci.yml", "candidate", PAYLOAD["source_sha"]))
         with patch.object(orchestration, "workflow_runs", return_value=[exact]), patch.object(orchestration, "run") as run:
@@ -163,8 +244,7 @@ class OrchestrationTests(unittest.TestCase):
             run.assert_called_once_with("gh", "workflow", "run", "ci.yml", "--repo", orchestration.REPOSITORY, "--ref", "candidate")
 
     def test_failed_or_wrong_head_never_promoted(self):
-        result = {"head_sha": PAYLOAD["source_sha"], "head_branch": "candidate", "event": "workflow_dispatch",
-                  "status": "completed", "conclusion": "failure", "html_url": "https://example.invalid/run"}
+        result = self.run_evidence("ci.yml", 1, PAYLOAD["source_sha"], "candidate") | {"conclusion": "failure"}
         with patch.object(orchestration, "output", return_value=json.dumps(result)), self.assertRaises(RuntimeError):
             orchestration.wait_green({"ci.yml": 1}, PAYLOAD["source_sha"], "candidate")
         with patch.object(orchestration, "output", return_value=json.dumps(result | {"head_sha": "a" * 40})), self.assertRaises(ValueError):
