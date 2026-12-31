@@ -1,0 +1,49 @@
+name: Lucash shell audit
+description: Discover and audit Bash scripts, type-check Lucash, and optionally verify
+  contracts or run ShellCheck.
+branding:
+  icon: shield
+  color: blue
+inputs:
+  version:
+    description: Exact Lucash release tag supporting --ci and --dialect, or source
+      to build the pinned action checkout.
+    default: v0.11.0
+  lsc-path:
+    description: Absolute path to an already-installed compatible lsc (takes precedence
+      over version).
+    default: ''
+  exclude:
+    description: Newline-separated repository-relative glob patterns to exclude.
+    default: ''
+  working-directory:
+    description: Repository directory relative to GITHUB_WORKSPACE.
+    default: .
+  verify:
+    description: Enable lsc contract verification; requires Z3 on PATH.
+    default: 'false'
+  shellcheck:
+    description: Run ShellCheck for ordinary Bash/sh scripts; requires ShellCheck
+      on PATH.
+    default: 'false'
+  level:
+    description: Type-checking floor (basic, strict, strong); only raise this deliberately.
+    default: basic
+outputs:
+  binary:
+    description: Path to the installed lsc executable.
+    value: ${{ steps.audit.outputs.binary }}
+runs:
+  using: composite
+  steps:
+  - id: audit
+    name: Audit Git-tracked shell scripts
+    uses: lucash-org/lucash/lucash/github-action@48895cbbc71652c8f7d4c3e40a4b93eda864f19e
+    with:
+      version: ${{ inputs.version }}
+      lsc-path: ${{ inputs.lsc-path }}
+      exclude: ${{ inputs.exclude }}
+      working-directory: ${{ inputs.working-directory }}
+      verify: ${{ inputs.verify }}
+      shellcheck: ${{ inputs.shellcheck }}
+      level: ${{ inputs.level }}

@@ -1,0 +1,74 @@
+name: Marketplace action CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  metadata:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check wrapper
+        run: python3 -B -m unittest discover -s tests -v
+  binary-smoke:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-26-intel, macos-26]
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Require real release configuration
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/release_gate.py --verify-public
+      - name: Make isolated good and bad fixture repositories
+        run: |
+          mkdir good bad
+          git -C good init -q
+          git -C bad init -q
+          python3 - <<'PYFIXTURE'
+          from pathlib import Path
+          Path("good/hello").write_text("#!/bin/bash\necho hello\n")
+          Path("good/greet.sh").write_text('function greet(name: string) { echo "$name"; }\ngreet hi\n')
+          Path("bad/unsafe.sh").write_text("cp $src /tmp\n")
+          Path("bad/wrong.lsh").write_text('function wait_for(seconds: number) { sleep "$seconds"; }\nwait_for soon\n')
+          PYFIXTURE
+          git -C good add hello greet.sh
+          git -C bad add unsafe.sh wrong.lsh
+      - name: Verify released binary installation and good scripts
+        uses: ./ # zizmor: ignore[self-repository]
+        id: audit
+        with:
+          working-directory: good
+      - name: Assert real executable and CI support
+        env:
+          LSC: ${{ steps.audit.outputs.binary }}
+        run: |
+          test -x "$LSC"
+          "$LSC" --version
+          "$LSC" --help | grep -F -- --ci
+          "$LSC" --help | grep -F -- --dialect
+      - name: Bad scripts must fail the same action
+        id: negative
+        continue-on-error: true
+        uses: ./ # zizmor: ignore[self-repository]
+        with:
+          working-directory: bad
+          lsc-path: ${{ steps.audit.outputs.binary }}
+      - name: Require negative control to fail
+        if: always()
+        env:
+          OUTCOME: ${{ steps.negative.outcome }}
+        run: test "$OUTCOME" = failure
