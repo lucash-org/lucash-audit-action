@@ -1,6 +1,6 @@
-name: Lucash shell audit
-description: Discover and audit Bash scripts, type-check Lucash, and optionally verify
-  contracts or run ShellCheck.
+name: Lucash shell static analysis
+description: 'Static analysis for Bash and Lucash: shell hazards, type errors, and
+  optional contract verification.'
 branding:
   icon: shield
   color: blue
