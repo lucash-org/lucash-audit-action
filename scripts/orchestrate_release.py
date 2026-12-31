@@ -152,6 +152,7 @@ def trigger(workflow, ref, sha, require_publish=False):
 
 def wait_green(ids, sha, ref, require_aggregate=True):
     pending = dict(ids)
+    checked = {}
     deadline = time.monotonic() + 40 * 60
     while pending and time.monotonic() < deadline:
         for workflow, run_id in list(pending.items()):
@@ -161,20 +162,46 @@ def wait_green(ids, sha, ref, require_aggregate=True):
             if actual["status"] == "completed":
                 if actual["conclusion"] != "success":
                     raise RuntimeError(f"{workflow} failed on exact candidate: {actual['html_url']}")
+                attempt = actual.get("run_attempt")
+                if type(attempt) is not int or attempt < 1:
+                    raise ValueError("Missing or invalid workflow run attempt")
                 require_test_jobs(workflow, run_id, sha, require_aggregate)
+                checked[workflow] = (run_id, attempt)
                 print(f"{workflow} green on {sha}: {actual['html_url']}", flush=True)
                 del pending[workflow]
         if pending:
             time.sleep(15)
     if pending:
         raise TimeoutError(f"Timed out waiting for exact test workflows: {', '.join(pending)}")
+    return checked
+
+
+def require_latest_runs(checked, sha, branch):
+    for workflow, (run_id, attempt) in checked.items():
+        runs = workflow_runs(workflow, branch, sha)
+        latest = runs[0] if runs else None
+        if (not latest or latest.get("id") != run_id or latest.get("run_attempt") != attempt
+                or latest.get("status") != "completed" or latest.get("conclusion") != "success"):
+            raise RuntimeError(f"{workflow} latest exact candidate run or attempt changed")
+
+
+def report_gate(commit, context, run_id, state):
+    # Construct URL from the verified run identity; never allow manifest inputs
+    # to choose the context, state, target SHA, or URL.
+    description = ("All required exact-candidate jobs passed" if state == "success"
+                   else "CI evidence changed during promotion; retry required")
+    response = json.loads(output("gh", "api", "--method", "POST", f"repos/{REPOSITORY}/statuses/{commit}",
+        "-f", f"state={state}", "-f", f"context={context}", "-f", f"description={description}",
+        "-f", f"target_url=https://github.com/{REPOSITORY}/actions/runs/{run_id}"))
+    if response.get("state") != state or response.get("context") != context:
+        raise ValueError("GitHub did not acknowledge the requested gate status")
 
 
 def report_candidate_gates(ids, base, commit, branch, tag):
     """Bridge verified dispatch checks to required commit status contexts."""
     if set(ids) != set(WORKFLOWS) or not branch.startswith("automation/lucash-release-"):
         raise ValueError("Only the complete generated branch CI evidence may report gate statuses")
-    wait_green(ids, commit, branch)
+    checked = wait_green(ids, commit, branch)
     # Dispatch jobs alone may not satisfy required status rules for a direct
     # push. A narrowly scoped writer reports the same exact evidence only after
     # BOTH workflows and ALL required jobs succeeded. No tag gets a status.
@@ -182,16 +209,25 @@ def report_candidate_gates(ids, base, commit, branch, tag):
         raise RuntimeError("Candidate or main changed since CI validation; refusing gate statuses")
     if git("ls-remote", "--tags", "origin", f"refs/tags/{tag}"):
         raise ValueError("Action release tag already exists; refusing gate statuses")
-    for workflow, context in GATES.items():
-        run_id = ids[workflow]
-        # Construct URL from the verified run identity; never trust API-provided
-        # links or let manifest input choose context/state/target SHA.
-        response = json.loads(output("gh", "api", "--method", "POST", f"repos/{REPOSITORY}/statuses/{commit}",
-            "-f", "state=success", "-f", f"context={context}",
-            "-f", "description=All required exact-candidate jobs passed",
-            "-f", f"target_url=https://github.com/{REPOSITORY}/actions/runs/{run_id}"))
-        if response.get("state") != "success" or response.get("context") != context:
-            raise ValueError("GitHub did not acknowledge the requested gate status")
+    require_latest_runs(checked, commit, branch)
+    attempted = []
+    try:
+        for workflow, context in GATES.items():
+            require_latest_runs(checked, commit, branch)
+            attempted.append((context, ids[workflow]))
+            report_gate(commit, context, ids[workflow], "success")
+        require_latest_runs(checked, commit, branch)
+    except Exception:
+        # If a newer run or rerun is observed after any write, close every
+        # attempted context (including an ambiguous HTTP response). Never push
+        # or tag after an evidence race, even when revocation itself fails.
+        for context, run_id in attempted:
+            try:
+                report_gate(commit, context, run_id, "failure")
+            except Exception as error:
+                print(f"::error::Could not revoke candidate status {context}: {type(error).__name__}", flush=True)
+        raise
+
 
 def promote(base, commit, tag):
     if refresh() != base:

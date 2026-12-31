@@ -138,7 +138,7 @@ class OrchestrationTests(unittest.TestCase):
     @staticmethod
     def run_evidence(workflow, run_id, sha, branch):
         return {"id": run_id, "head_sha": sha, "head_branch": branch, "event": "workflow_dispatch",
-                "status": "completed", "conclusion": "success", "html_url": "https://example.invalid/run",
+                "status": "completed", "conclusion": "success", "html_url": "https://example.invalid/run", "run_attempt": 1,
                 "path": f".github/workflows/{workflow}",
                 "repository": {"full_name": orchestration.REPOSITORY},
                 "head_repository": {"full_name": orchestration.REPOSITORY}}
@@ -169,7 +169,8 @@ class OrchestrationTests(unittest.TestCase):
                   "binary-smoke (macos-26-intel)", "binary-smoke (macos-26)", "audit-ci-dispatch-gate"]
         images = ["build (ubuntu-24.04, amd64)", "build (ubuntu-24.04-arm, arm64)", "audit-image-dispatch-gate"]
         for fault in (None, "wrong_workflow", "skipped_job", "skipped_gate", "wrong_job_head",
-                      "failed_run", "stale_base", "stale_branch", "existing_tag", "status_rejected"):
+                      "failed_run", "stale_base", "stale_branch", "existing_tag", "status_rejected",
+                      "newer_failed", "newer_queued", "new_attempt", "race_after_reporting"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temp:
                 root = fixture_root(temp)
                 event = Path(temp) / "event.json"
@@ -179,15 +180,28 @@ class OrchestrationTests(unittest.TestCase):
                 workflows = {1: "ci.yml", 2: "image.yml"}
                 posted = []
 
+                def latest(workflow, ref, head):
+                    run_id = 1 if workflow == "ci.yml" else 2
+                    result = self.run_evidence(workflow, run_id, head, ref)
+                    if run_id == 2:
+                        if fault == "newer_failed":
+                            result |= {"id": 3, "conclusion": "failure"}
+                        if fault == "newer_queued":
+                            result |= {"id": 3, "status": "queued", "conclusion": None}
+                        if fault == "new_attempt" or (fault == "race_after_reporting" and len(posted) == 2):
+                            result |= {"run_attempt": 2}
+                    return [result]
+
                 def api(*args, **kwargs):
                     self.assertEqual(("gh", "api"), args[:2])
                     if args[2:4] == ("--method", "POST"):
                         self.assertEqual(f"repos/{orchestration.REPOSITORY}/statuses/{sha}", args[4])
                         context = next(x.removeprefix("context=") for x in args if x.startswith("context="))
-                        self.assertIn("state=success", args)
-                        self.assertIn(f"target_url=https://github.com/{orchestration.REPOSITORY}/actions/runs/{len(posted)+1}", args)
-                        posted.append(context)
-                        return json.dumps({"state": "failure" if fault == "status_rejected" else "success", "context": context})
+                        state = next(x.removeprefix("state=") for x in args if x.startswith("state="))
+                        run_id = 1 if context == "audit-ci-gate" else 2
+                        self.assertIn(f"target_url=https://github.com/{orchestration.REPOSITORY}/actions/runs/{run_id}", args)
+                        posted.append((context, state))
+                        return json.dumps({"state": "failure" if fault == "status_rejected" else state, "context": context})
                     endpoint = args[2]
                     self.assertIn(orchestration.REPOSITORY, endpoint)
                     run_id = 1 if "/runs/1" in endpoint else 2
@@ -216,16 +230,23 @@ class OrchestrationTests(unittest.TestCase):
                         patch.object(orchestration, "git_write"), patch.object(orchestration, "historical_state", return_value=None), \
                         patch.object(orchestration, "prepare_commit", return_value=(branch, sha, tag)), \
                         patch.object(orchestration, "trigger", side_effect=[1, 2]), patch.object(orchestration, "output", side_effect=api), \
+                        patch.object(orchestration, "workflow_runs", side_effect=latest), \
                         patch.object(orchestration, "promote") as promote, patch.object(orchestration, "finish") as finish:
                     if fault:
                         with self.assertRaises((ValueError, RuntimeError)):
                             orchestration.main()
                         promote.assert_not_called()
                         finish.assert_not_called()
-                        self.assertEqual(["audit-ci-gate"] if fault == "status_rejected" else [], posted)
+                        expected = []
+                        if fault == "status_rejected":
+                            expected = [("audit-ci-gate", "success"), ("audit-ci-gate", "failure")]
+                        if fault == "race_after_reporting":
+                            expected = [("audit-ci-gate", "success"), ("audit-image-gate", "success"),
+                                        ("audit-ci-gate", "failure"), ("audit-image-gate", "failure")]
+                        self.assertEqual(expected, posted)
                     else:
                         orchestration.main()
-                        self.assertEqual(["audit-ci-gate", "audit-image-gate"], posted)
+                        self.assertEqual([("audit-ci-gate", "success"), ("audit-image-gate", "success")], posted)
                         promote.assert_called_once_with(base, sha, tag)
                         finish.assert_called_once_with({"action_tag": tag, "upstream": PAYLOAD})
 
