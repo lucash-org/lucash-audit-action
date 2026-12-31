@@ -31,7 +31,7 @@ Use a reviewed full action commit SHA for maximum supply-chain stability. The de
 
 | Input | Default | Purpose |
 | --- | --- | --- |
-| version | v0.11.0 | Exact stable compatible Lucash release, or source |
+| version | pinned in `action.yml` | Exact stable compatible Lucash release, or source |
 | lsc-path | empty | Caller-provided compatible checker (takes precedence) |
 | working-directory | . | Git root relative to workspace |
 | exclude | empty | Newline-separated relative glob patterns |
@@ -80,8 +80,9 @@ This is illustrative until a tested image release is published; substitute real 
 `scripts/sync.py` generates the single root action metadata and lock from a local reviewed Lucash checkout. The generator owns this wrapper’s Marketplace name and description so upstream synchronization cannot silently revert the listing copy. Python 3.11+ with PyYAML is needed for maintenance/tests only. Native action synchronization needs no write credentials; the separate protected-tag image publisher uses only its release-scoped GitHub token and attestation permissions. For an actual release (after checking the exact tag and release CI):
 
 ```bash
-python3 scripts/sync.py --source /path/to/lucash --ref v0.11.0 --version v0.11.0
-python3 scripts/sync.py --source /path/to/lucash --ref v0.11.0 --version v0.11.0 --check
+release=vMAJOR.MINOR.PATCH # substitute the verified release tag
+python3 scripts/sync.py --source /path/to/lucash --ref "$release" --version "$release"
+python3 scripts/sync.py --source /path/to/lucash --ref "$release" --version "$release" --check
 python3 -B -m unittest discover -s tests -v
 python3 scripts/release_gate.py
 ```
@@ -110,3 +111,9 @@ python3 -B scripts/smoke_image.py lucash-ci:test
 ```
 
 The image builds on both native architecture runners in CI. Before enabling publishing, restrict creation of `v*` tags to the approved release owner/bot and block updates/deletions via repository rules. A protected semver release tag can publish the exact tested architecture artifacts, attest their combined manifest and promote its digest to the release tag without rebuilding. No PR publishes. The first GHCR package starts private even if this repository is public; a maintainer must explicitly set this specific package to public and verify anonymous pulls of both platform manifests before documenting or pinning its digest in consumers. Never overwrite the release image tag; consumers should use the immutable manifest digest.
+
+### Automatic downstream release synchronization
+
+The upstream Lucash release workflow may call the named `lucash-distribute.yml` workflow on `main` using a **repository-scoped Actions-write** token and one `manifest` JSON input containing `tag`, `source_sha` and `sha256` for exactly the four native archive targets. No cross-repository Contents write is needed. Actions-write permissions are scoped to this repository, not a single named workflow: the credential could also dispatch/cancel other workflows here, so restrict its lifetime and repository selection. Within this repository, the workflow's own scoped `GITHUB_TOKEN` independently verifies the public stable tag, commit, all archive digests and hosted release attestations. It generates only the approved wrapper/image pin files and immutable release state in a predictable candidate branch. It dispatches existing native CI (all four hosted targets) and image CI (both native Linux architectures) at that exact candidate commit and waits for both to pass. If main changed in the meantime, sync fails safely rather than overwriting it. On success, it atomically advances main and creates the next SemVer patch tag. It explicitly dispatches the protected-tag image workflow, waits for a successful publication job, then creates the GitHub Release. GITHUB_TOKEN pushes do not trigger ordinary workflow runs, but `workflow_dispatch` does. No tag/image overwrite or downgrade is allowed. The upstream publisher serializes dispatch and waits for its exact run. Manual concurrent dispatches use GitHub’s single-pending concurrency behavior; if a pending run is canceled, re-dispatch its exact verified manifest. Re-dispatch the same verified manifest to resume an interrupted release; an exact historical tag may finish without moving main backward, and a newer release completes the prior promoted state first. Candidate branches include the base SHA so retried fixes on main stage a fresh branch; existing unexpected branches/tags/releases fail closed instead of forcing changes.
+
+Before enabling the workflow, ensure repository rules permit the approved automation actor to advance main and create the protected `v*` tags, while blocking updates and deletion of existing release tags. If rules disallow the repo's `GITHUB_TOKEN`, this workflow intentionally stops; never grant broad bypass credentials. The existing Marketplace listing and GHCR package must be public and configured by the owner. The supported GitHub Releases API publishes an installable action version but does not have a Marketplace-publish checkbox; after release the run performs a best-effort anonymous read of the public Marketplace listing for the exact tag. If not confirmed, its summary and warning identify the release UI follow-up. Do not claim an API release updated the Marketplace until the public listing shows that version.

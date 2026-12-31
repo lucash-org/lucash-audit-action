@@ -1,5 +1,6 @@
 name: Prebuilt Linux CI image
 on:
+  workflow_dispatch:
   pull_request:
   push:
     branches: [main]
@@ -61,7 +62,7 @@ jobs:
           compression-level: 0
   publish:
     needs: build
-    if: github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected && github.repository == 'lucash-org/lucash-audit-action'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref_type == 'tag' && github.ref_protected && github.repository == 'lucash-org/lucash-audit-action'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -81,6 +82,7 @@ jobs:
         id: stage
         env:
           GHCR_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
           VERSION: ${{ github.ref_name }}
         run: |
           set -euo pipefail
@@ -88,8 +90,15 @@ jobs:
           image=ghcr.io/lucash-org/lucash-audit-action
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           if docker buildx imagetools inspect "$image:$VERSION" >manifest.txt 2>manifest-error.txt; then
-            echo 'Release image tag already exists; refusing overwrite' >&2
-            exit 1
+            digest=$(docker buildx imagetools inspect "$image:$VERSION" --format '{{json .Manifest.Digest}}' | tr -d '"')
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+            # Only resume an image promoted by this trusted release workflow at
+            # the same immutable source tag/commit. Never overwrite its digest.
+            gh attestation verify "oci://$image@$digest" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/image.yml" \
+              --source-ref "refs/tags/$VERSION" --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
+            printf 'digest=%s\nreuse=true\n' "$digest" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           if ! grep -Eiq 'manifest unknown|not found' manifest-error.txt; then
             cat manifest-error.txt >&2
@@ -111,8 +120,9 @@ jobs:
           docker buildx imagetools create --tag "$stage" "${refs[@]}"
           digest=$(docker buildx imagetools inspect "$stage" --format '{{json .Manifest.Digest}}' | tr -d '"')
           [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
-          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+          printf 'digest=%s\nreuse=false\n' "$digest" >> "$GITHUB_OUTPUT"
       - name: Attest tested manifest before release tag promotion
+        if: steps.stage.outputs.reuse != 'true'
         uses: actions/attest-build-provenance@43d14bc2b83dec42d39ecae14e916627a18bb661 # v3
         with:
           subject-name: ghcr.io/lucash-org/lucash-audit-action
@@ -122,20 +132,29 @@ jobs:
         env:
           VERSION: ${{ github.ref_name }}
           DIGEST: ${{ steps.stage.outputs.digest }}
+          REUSE: ${{ steps.stage.outputs.reuse }}
         run: |
           set -euo pipefail
           [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
           image=ghcr.io/lucash-org/lucash-audit-action
           if docker buildx imagetools inspect "$image:$VERSION" >manifest.txt 2>manifest-error.txt; then
-            echo 'Release image tag already exists; refusing overwrite' >&2
-            exit 1
+            test "$REUSE" = true # do not promote over any existing image
+          else
+            test "$REUSE" = false # do not recreate a disappearing release tag
+            grep -Eiq 'manifest unknown|not found' manifest-error.txt
+            docker buildx imagetools create --tag "$image:$VERSION" "$image@$DIGEST"
           fi
-          grep -Eiq 'manifest unknown|not found' manifest-error.txt
-          docker buildx imagetools create --tag "$image:$VERSION" "$image@$DIGEST"
           observed=$(docker buildx imagetools inspect "$image:$VERSION" --format '{{json .Manifest.Digest}}' | tr -d '"')
           test "$observed" = "$DIGEST"
           printf 'Consumer immutable image: %s@%s\n' "$image" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+          printf '{"tag":"%s","source_sha":"%s","digest":"%s"}\n' "$VERSION" "$GITHUB_SHA" "$DIGEST" > image-release.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: image-release-digest
+          path: image-release.json
+          if-no-files-found: error
+          retention-days: 90
       - name: End registry login
         if: always()
         run: docker logout ghcr.io

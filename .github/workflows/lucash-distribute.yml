@@ -1,0 +1,31 @@
+name: Sync verified upstream Lucash release
+on:
+  workflow_dispatch:
+    inputs:
+      manifest:
+        description: Verified upstream release manifest (JSON)
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: lucash-release-sync
+  cancel-in-progress: false
+jobs:
+  sync:
+    if: github.repository == 'lucash-org/lucash-audit-action' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 160
+    permissions:
+      contents: write
+      actions: write
+      attestations: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify, test and update immutable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/orchestrate_release.py
