@@ -1,11 +1,15 @@
-# Lucash shell audit
+# Lucash shell static analysis
 
-Scan Git-tracked shell scripts without executing them. Catch Bash hazards and type errors in Lucash; optionally add ShellCheck and Z3 contract verification. This action is a small version-pinned wrapper around the reviewed [Lucash implementation](https://github.com/lucash-org/lucash/tree/main/lucash/github-action). No forked checker or copy of the audit engine is maintained here.
+Static analysis for Bash and Lucash scripts in GitHub Actions. Automatically discover Git-tracked shell scripts without executing them, report shell hazards, and type-check Lucash code. Optionally use Z3 to verify supported Lucash contracts.
+
+Use Lucash alongside ShellCheck, not as a replacement for it. ShellCheck provides linting for ordinary shell scripts; Lucash adds its own shell audit, gradual type checking, and optional contract verification. Enable ShellCheck in the same action to run both on the appropriate files.
+
+This action wraps the reviewed [Lucash implementation](https://github.com/lucash-org/lucash/tree/main/lucash/github-action) at an immutable commit. No forked checker or copy of the audit engine is maintained here.
 
 Use this action in an ordinary pull request workflow:
 
 ```yaml
-name: Shell audit
+name: Lucash shell static analysis
 on: [pull_request]
 permissions:
   contents: read
@@ -39,7 +43,7 @@ The binary output contains the installed checker path. Linux and macOS x86-64/AR
 
 ## Maintenance
 
-`scripts/sync.py` generates the single root action metadata and lock from a local reviewed Lucash checkout. Python 3.11+ with PyYAML is needed for maintenance/tests only. No write credentials or publishing automation are needed. For an actual release (after checking the exact tag and release CI):
+`scripts/sync.py` generates the single root action metadata and lock from a local reviewed Lucash checkout. The generator owns this wrapper’s Marketplace name and description so upstream synchronization cannot silently revert the listing copy. Python 3.11+ with PyYAML is needed for maintenance/tests only. No write credentials or publishing automation are needed. For an actual release (after checking the exact tag and release CI):
 
 ```bash
 python3 scripts/sync.py --source /path/to/lucash --ref v0.11.0 --version v0.11.0

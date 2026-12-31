@@ -20,8 +20,11 @@ class WrapperTests(unittest.TestCase):
         self.step, = self.metadata["runs"]["steps"]
 
     def test_marketplace_metadata_and_single_entrypoint(self):
-        self.assertEqual("Lucash shell audit", self.metadata["name"])
-        self.assertTrue(self.metadata["description"])
+        self.assertEqual("Lucash shell static analysis", self.metadata["name"])
+        self.assertEqual(
+            "Static analysis for Bash and Lucash: shell hazards, type errors, and optional contract verification.",
+            self.metadata["description"],
+        )
         self.assertEqual("composite", self.metadata["runs"]["using"])
         self.assertEqual({"icon": "shield", "color": "blue"}, self.metadata["branding"])
         self.assertFalse((ROOT / "action.yaml").exists())

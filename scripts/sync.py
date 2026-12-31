@@ -12,6 +12,11 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 UPSTREAM = "lucash-org/lucash/lucash/github-action"
 ACTION_PATH = "lucash/github-action/action.yml"
+# Marketplace display metadata belongs to this wrapper, not the nested action.
+MARKETPLACE_NAME = "Lucash shell static analysis"
+MARKETPLACE_DESCRIPTION = (
+    "Static analysis for Bash and Lucash: shell hazards, type errors, and optional contract verification."
+)
 INPUTS = {"version", "lsc-path", "exclude", "working-directory", "verify", "shellcheck", "level"}
 
 
@@ -39,8 +44,8 @@ def generate(repo, ref, version, preview):
         raise ValueError("Upstream action implementation type changed")
     inputs["version"]["default"] = version
     wrapper = {
-        "name": metadata["name"],
-        "description": metadata["description"],
+        "name": MARKETPLACE_NAME,
+        "description": MARKETPLACE_DESCRIPTION,
         "branding": {"icon": "shield", "color": "blue"},
         "inputs": inputs,
         "outputs": {"binary": {

@@ -42,6 +42,18 @@ class SyncTests(unittest.TestCase):
         self.assertEqual({k: "${{ inputs." + k + " }}" for k in sync.INPUTS},
                          data["runs"]["steps"][0]["with"])
 
+    def test_marketplace_display_metadata_is_independent_of_upstream_copy(self):
+        for metadata in (METADATA, METADATA | {"name": "Renamed upstream", "description": "New copy"}):
+            with self.subTest(metadata=metadata):
+                wrapper, _ = self.generate(metadata=metadata)
+                data = yaml.safe_load(wrapper)
+                self.assertEqual("Lucash shell static analysis", data["name"])
+                self.assertEqual(
+                    "Static analysis for Bash and Lucash: shell hazards, type errors, and optional contract verification.",
+                    data["description"],
+                )
+                self.assertEqual(sync.UPSTREAM + "@" + SHA, data["runs"]["steps"][0]["uses"])
+
     def test_tag_and_version_mismatch_rejected(self):
         for changes in ({"tag_sha": "b" * 40}, {"version": "9.8.6"}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
