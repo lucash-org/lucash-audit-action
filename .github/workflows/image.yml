@@ -158,3 +158,16 @@ jobs:
       - name: End registry login
         if: always()
         run: docker logout ghcr.io
+
+  audit-image-gate:
+    name: ${{ github.event_name == 'workflow_dispatch' && 'audit-image-dispatch-gate' || 'audit-image-gate' }}
+    needs: [build]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require all dependency results to be successful
+        env:
+          BUILD: ${{ needs.build.result }}
+        run: test "$BUILD" = success
