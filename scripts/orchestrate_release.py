@@ -16,6 +16,8 @@ REPOSITORY = "lucash-org/lucash-audit-action"
 IMAGE = "ghcr.io/" + REPOSITORY
 MANIFEST = re.compile(r"sha256:[a-f0-9]{64}\Z")
 WORKFLOWS = ("ci.yml", "image.yml")
+GATES = {"ci.yml": "audit-ci-gate", "image.yml": "audit-image-gate"}
+DISPATCH_GATES = {workflow: context.replace("-gate", "-dispatch-gate") for workflow, context in GATES.items()}
 AUTH = ("-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential")
 
 
@@ -77,41 +79,66 @@ def prepare_commit(payload, base, temporary):
     return branch, commit, action_tag
 
 
+def exact_run(run_data, workflow, ref, sha):
+    return (run_data.get("head_sha") == sha and run_data.get("head_branch") == ref
+            and run_data.get("event") == "workflow_dispatch"
+            and run_data.get("path") == f".github/workflows/{workflow}"
+            and (run_data.get("repository") or {}).get("full_name") == REPOSITORY
+            and (run_data.get("head_repository") or {}).get("full_name") == REPOSITORY)
+
+
 def workflow_runs(workflow, ref, sha):
     response = json.loads(output("gh", "api", "--method", "GET",
         f"repos/{REPOSITORY}/actions/workflows/{workflow}/runs",
         "-f", f"head_sha={sha}", "-f", "event=workflow_dispatch", "-F", "per_page=100"))
-    return [r for r in response["workflow_runs"] if r["head_sha"] == sha and r["head_branch"] == ref
-            and r["event"] == "workflow_dispatch"]
+    return sorted((r for r in response["workflow_runs"] if exact_run(r, workflow, ref, sha)),
+                  key=lambda r: r["id"], reverse=True)
 
 
-def jobs_for(run_id):
-    pages = json.loads(output("gh", "api", f"repos/{REPOSITORY}/actions/runs/{run_id}/jobs", "--paginate", "--slurp"))
-    return {job["name"]: job["conclusion"] for page in pages for job in page["jobs"]}
+def jobs_for(run_id, sha=None):
+    # GitHub's default `filter=latest` reports the newest execution of each
+    # individual job, including successful jobs retained by a partial rerun.
+    pages = json.loads(output("gh", "api", f"repos/{REPOSITORY}/actions/runs/{run_id}/jobs?filter=latest",
+                              "--paginate", "--slurp"))
+    observed = {}
+    for page in pages:
+        for job in page["jobs"]:
+            if (job.get("run_id") != run_id or (sha is not None and job.get("head_sha") != sha)
+                    or job.get("status") != "completed"):
+                raise ValueError("Job identity or completion mismatch")
+            if job["name"] in observed:
+                raise ValueError("Duplicate job name; refusing ambiguous CI evidence")
+            observed[job["name"]] = job["conclusion"]
+    return observed
 
 
 def published_job(run_id):
     return jobs_for(run_id).get("publish") == "success"
 
 
-def require_test_jobs(workflow, run_id):
+def require_test_jobs(workflow, run_id, sha=None, require_aggregate=True):
     required = {
         "ci.yml": {"metadata", "binary-smoke (ubuntu-24.04)", "binary-smoke (ubuntu-24.04-arm)",
                    "binary-smoke (macos-26-intel)", "binary-smoke (macos-26)"},
         "image.yml": {"build (ubuntu-24.04, amd64)", "build (ubuntu-24.04-arm, arm64)"},
     }[workflow]
-    observed = jobs_for(run_id)
+    # Older immutable image tags may predate the aggregate check. Their
+    # protected-tag publication still requires both builds and the publish job.
+    if require_aggregate:
+        required.add(DISPATCH_GATES[workflow])
+    observed = jobs_for(run_id, sha)
     if any(observed.get(name) != "success" for name in required):
         raise ValueError(f"{workflow} reports green but did not pass every required exact-head test job")
 
 
 def trigger(workflow, ref, sha, require_publish=False):
     runs = workflow_runs(workflow, ref, sha)
-    good = next((r for r in runs if r["status"] == "completed" and r["conclusion"] == "success"
-                 and (not require_publish or published_job(r["id"]))), None)
-    pending = next((r for r in runs if r["status"] != "completed"), None)
-    if good or pending:
-        return (good or pending)["id"]
+    # A previous successful run must not mask a newer failed or queued run.
+    latest = runs[0] if runs else None
+    if latest and latest["status"] != "completed":
+        return latest["id"]
+    if latest and latest["conclusion"] == "success" and (not require_publish or published_job(latest["id"])):
+        return latest["id"]
     seen = {r["id"] for r in runs}
     run("gh", "workflow", "run", workflow, "--repo", REPOSITORY, "--ref", ref)
     until = time.monotonic() + 180
@@ -123,24 +150,83 @@ def trigger(workflow, ref, sha, require_publish=False):
     raise TimeoutError(f"No exact-head {workflow} dispatch run appeared for {ref}")
 
 
-def wait_green(ids, sha, ref):
+def wait_green(ids, sha, ref, require_aggregate=True):
     pending = dict(ids)
+    checked = {}
     deadline = time.monotonic() + 40 * 60
     while pending and time.monotonic() < deadline:
         for workflow, run_id in list(pending.items()):
             actual = json.loads(output("gh", "api", f"repos/{REPOSITORY}/actions/runs/{run_id}"))
-            if actual["head_sha"] != sha or actual["head_branch"] != ref or actual["event"] != "workflow_dispatch":
+            if actual.get("id") != run_id or not exact_run(actual, workflow, ref, sha):
                 raise ValueError("Run identity mismatch")
             if actual["status"] == "completed":
                 if actual["conclusion"] != "success":
                     raise RuntimeError(f"{workflow} failed on exact candidate: {actual['html_url']}")
-                require_test_jobs(workflow, run_id)
+                attempt = actual.get("run_attempt")
+                if type(attempt) is not int or attempt < 1:
+                    raise ValueError("Missing or invalid workflow run attempt")
+                require_test_jobs(workflow, run_id, sha, require_aggregate)
+                checked[workflow] = (run_id, attempt)
                 print(f"{workflow} green on {sha}: {actual['html_url']}", flush=True)
                 del pending[workflow]
         if pending:
             time.sleep(15)
     if pending:
         raise TimeoutError(f"Timed out waiting for exact test workflows: {', '.join(pending)}")
+    return checked
+
+
+def require_latest_runs(checked, sha, branch):
+    for workflow, (run_id, attempt) in checked.items():
+        runs = workflow_runs(workflow, branch, sha)
+        latest = runs[0] if runs else None
+        if (not latest or latest.get("id") != run_id or latest.get("run_attempt") != attempt
+                or latest.get("status") != "completed" or latest.get("conclusion") != "success"):
+            raise RuntimeError(f"{workflow} latest exact candidate run or attempt changed")
+
+
+def report_gate(commit, context, run_id, state):
+    # Construct URL from the verified run identity; never allow manifest inputs
+    # to choose the context, state, target SHA, or URL.
+    description = ("All required exact-candidate jobs passed" if state == "success"
+                   else "CI evidence changed during promotion; retry required")
+    response = json.loads(output("gh", "api", "--method", "POST", f"repos/{REPOSITORY}/statuses/{commit}",
+        "-f", f"state={state}", "-f", f"context={context}", "-f", f"description={description}",
+        "-f", f"target_url=https://github.com/{REPOSITORY}/actions/runs/{run_id}"))
+    if response.get("state") != state or response.get("context") != context:
+        raise ValueError("GitHub did not acknowledge the requested gate status")
+
+
+def report_candidate_gates(ids, base, commit, branch, tag):
+    """Bridge verified dispatch checks to required commit status contexts."""
+    if set(ids) != set(WORKFLOWS) or not branch.startswith("automation/lucash-release-"):
+        raise ValueError("Only the complete generated branch CI evidence may report gate statuses")
+    checked = wait_green(ids, commit, branch)
+    # Dispatch jobs alone may not satisfy required status rules for a direct
+    # push. A narrowly scoped writer reports the same exact evidence only after
+    # BOTH workflows and ALL required jobs succeeded. No tag gets a status.
+    if refresh() != base or remote_branch(branch) != commit:
+        raise RuntimeError("Candidate or main changed since CI validation; refusing gate statuses")
+    if git("ls-remote", "--tags", "origin", f"refs/tags/{tag}"):
+        raise ValueError("Action release tag already exists; refusing gate statuses")
+    require_latest_runs(checked, commit, branch)
+    attempted = []
+    try:
+        for workflow, context in GATES.items():
+            require_latest_runs(checked, commit, branch)
+            attempted.append((context, ids[workflow]))
+            report_gate(commit, context, ids[workflow], "success")
+        require_latest_runs(checked, commit, branch)
+    except Exception:
+        # If a newer run or rerun is observed after any write, close every
+        # attempted context (including an ambiguous HTTP response). Never push
+        # or tag after an evidence race, even when revocation itself fails.
+        for context, run_id in attempted:
+            try:
+                report_gate(commit, context, run_id, "failure")
+            except Exception as error:
+                print(f"::error::Could not revoke candidate status {context}: {type(error).__name__}", flush=True)
+        raise
 
 
 def promote(base, commit, tag):
@@ -187,7 +273,7 @@ def ensure_image(tag, commit):
     # GITHUB_TOKEN tag pushes do not start workflows. Explicit workflow_dispatch
     # is a documented exception, and runs the protected-tag publisher at this tag.
     run_id = trigger("image.yml", tag, commit, require_publish=True)
-    wait_green({"image.yml": run_id}, commit, tag)
+    wait_green({"image.yml": run_id}, commit, tag, require_aggregate=False)
     if not published_job(run_id):
         raise ValueError("Image workflow passed without an actual successful protected-tag publish job")
     # The publisher writes only after promotion verifies the exact manifest.
@@ -320,7 +406,7 @@ def main():
                 raise RuntimeError("Main changed while completing prior release")
         branch, commit, tag = prepare_commit(payload, base, temporary)
         ids = {workflow: trigger(workflow, branch, commit) for workflow in WORKFLOWS}
-        wait_green(ids, commit, branch)
+        report_candidate_gates(ids, base, commit, branch, tag)
         promote(base, commit, tag)
         finish({"action_tag": tag, "upstream": payload})
 
