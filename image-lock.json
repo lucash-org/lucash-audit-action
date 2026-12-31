@@ -1,0 +1,7 @@
+{
+  "checker_version": "v0.11.0",
+  "archives": {
+    "amd64": "26b23d6e296370873c6668a499f7fc18cf636156aaf7e4ded7ae52d6c95f3d49",
+    "arm64": "7f55ef5157618fa9a11d0c4719662aecbbc6ae0492bd23b97823308ecf2fe44e"
+  }
+}

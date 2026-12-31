@@ -43,19 +43,36 @@ def generate(repo, ref, version, preview):
     if metadata["runs"]["using"] != "composite":
         raise ValueError("Upstream action implementation type changed")
     inputs["version"]["default"] = version
+    image_input = {"description": "Optional immutable Debian Linux CI image (ghcr.io/lucash-org/lucash-audit-action@sha256:...).", "default": ""}
     wrapper = {
         "name": MARKETPLACE_NAME,
         "description": MARKETPLACE_DESCRIPTION,
         "branding": {"icon": "shield", "color": "blue"},
-        "inputs": inputs,
+        "inputs": inputs | {"image": image_input},
         "outputs": {"binary": {
             "description": metadata["outputs"]["binary"]["description"],
             "value": "${{ steps.audit.outputs.binary }}",
         }},
         "runs": {"using": "composite", "steps": [{
             "id": "audit", "name": "Audit Git-tracked shell scripts",
+            "if": "${{ inputs.image == '' }}",
             "uses": UPSTREAM + "@" + sha,
             "with": {key: "${{ inputs." + key + " }}" for key in inputs},
+        }, {
+            "name": "Audit with prebuilt Linux image",
+            "if": "${{ inputs.image != '' }}",
+            "shell": "bash",
+            "env": {
+                "AUDIT_IMAGE": "${{ inputs.image }}",
+                "LSC_VERSION": "${{ inputs.version }}",
+                "LSC_PATH": "${{ inputs.lsc-path }}",
+                "AUDIT_EXCLUDE": "${{ inputs.exclude }}",
+                "AUDIT_DIRECTORY": "${{ inputs.working-directory }}",
+                "AUDIT_VERIFY": "${{ inputs.verify }}",
+                "AUDIT_SHELLCHECK": "${{ inputs.shellcheck }}",
+                "AUDIT_LEVEL": "${{ inputs.level }}",
+            },
+            "run": 'python3 -B "$GITHUB_ACTION_PATH/scripts/run_image.py"',
         }]},
     }
     lock = {

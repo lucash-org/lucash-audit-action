@@ -4,7 +4,7 @@ Static analysis for Bash and Lucash scripts in GitHub Actions. Automatically dis
 
 Use Lucash alongside ShellCheck, not as a replacement for it. ShellCheck provides linting for ordinary shell scripts; Lucash adds its own shell audit, gradual type checking, and optional contract verification. Enable ShellCheck in the same action to run both on the appropriate files.
 
-This action wraps the reviewed [Lucash implementation](https://github.com/lucash-org/lucash/tree/main/lucash/github-action) at an immutable commit. No forked checker or copy of the audit engine is maintained here.
+This action wraps the reviewed [Lucash implementation](https://github.com/lucash-org/lucash/tree/main/lucash/github-action) at an immutable commit. No forked checker or copy of the audit engine is maintained here. The optional image embeds the same exact immutable scanner files at build time.
 
 Use this action in an ordinary pull request workflow:
 
@@ -38,12 +38,46 @@ Use a reviewed full action commit SHA for maximum supply-chain stability. The de
 | level | basic | Minimum type-checking level |
 | shellcheck | false | ShellCheck on ordinary shell scripts |
 | verify | false | Verify supported contracts with Z3 |
+| image | empty | Immutable prebuilt Linux image reference (optional) |
 
-The binary output contains the installed checker path. Linux and macOS x86-64/ARM64 are supported in release mode. Python 3.10+, Git and GitHub CLI are required; optional tools are not silently skipped. See upstream documentation for discovery and verification limits; this is static analysis, not a proof of arbitrary runtime behavior or a sandbox. Use unprivileged PR workflows, never secret-bearing pull_request_target.
+The binary output contains the installed checker path in native mode and is empty in image mode (the binary lives inside the container). Linux and macOS x86-64/ARM64 are supported in release mode. Python 3.10+, Git and GitHub CLI are required; optional tools are not silently skipped. See upstream documentation for discovery and verification limits; this is static analysis, not a proof of arbitrary runtime behavior or a sandbox. Use unprivileged PR workflows, never secret-bearing pull_request_target.
+
+## Generated-file exclusions
+
+Use explicit Git-root-relative multiline globs for tracked generated files you do not intend to audit. For example:
+
+```yaml
+with:
+  exclude: |
+    dist/**
+    vendor/generated/**
+```
+
+Tracked generated files are not excluded by default; any file header can be supplied by an untrusted author. Do not use broad exclusions that hide scripts you want checked.
+
+## Optional prebuilt Linux image
+
+Native mode remains the default. To use a published image instead, pin the actual digest from a tested release's **Prebuilt Linux CI image** workflow summary:
+
+```yaml
+- uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+  with:
+    persist-credentials: false
+- uses: lucash-org/lucash-audit-action@<reviewed-action-release>
+  with:
+    image: ghcr.io/lucash-org/lucash-audit-action@sha256:<verified-manifest-digest>
+    shellcheck: "true"
+    verify: "true"
+    exclude: |
+      dist/**
+      vendor/generated/**
+```
+
+This is illustrative until a tested image release is published; substitute real release and digest, never a floating tag. Before selecting the digest, independently verify provenance with `gh attestation verify oci://ghcr.io/lucash-org/lucash-audit-action@sha256:<verified-manifest-digest> --repo lucash-org/lucash-audit-action --signer-workflow lucash-org/lucash-audit-action/.github/workflows/image.yml --source-ref refs/tags/<reviewed-action-release> --deny-self-hosted-runners`; image mode itself pins the digest and checks its locked version/revision labels. Debian slim includes Lucash's pinned native Linux `lsc`, Python, Git, CA certificates, ShellCheck and Z3 on amd64 and arm64. This repository is MIT-licensed; bundled Debian packages retain their individual licenses and copyright notices. The image does not force ShellCheck or verification on: toggle each as desired. Image mode is Linux Docker only (macOS uses native mode), requires a regular Git checkout root (not a linked worktree), and rejects source mode, version mismatches and `lsc-path`. It pulls before running a read-only, no-network, capability-dropped container as the runner UID/GID, with only the selected checkout bind-mounted and explicit audit settings passed in. It rejects local Git config includes, persisted HTTP extra headers, and credential-bearing HTTP remote URLs, but is not a secret scanner. Do not include sensitive files in the checkout or use a privileged or secret-bearing PR workflow. The container does not execute discovered scripts. Warm image startup avoids installation; cold pulls may cost more than native execution, especially with Z3 included.
 
 ## Maintenance
 
-`scripts/sync.py` generates the single root action metadata and lock from a local reviewed Lucash checkout. The generator owns this wrapper’s Marketplace name and description so upstream synchronization cannot silently revert the listing copy. Python 3.11+ with PyYAML is needed for maintenance/tests only. No write credentials or publishing automation are needed. For an actual release (after checking the exact tag and release CI):
+`scripts/sync.py` generates the single root action metadata and lock from a local reviewed Lucash checkout. The generator owns this wrapper’s Marketplace name and description so upstream synchronization cannot silently revert the listing copy. Python 3.11+ with PyYAML is needed for maintenance/tests only. Native action synchronization needs no write credentials; the separate protected-tag image publisher uses only its release-scoped GitHub token and attestation permissions. For an actual release (after checking the exact tag and release CI):
 
 ```bash
 python3 scripts/sync.py --source /path/to/lucash --ref v0.11.0 --version v0.11.0
@@ -63,3 +97,16 @@ python3 -B scripts/smoke_local.py --source /path/to/lucash --checker /absolute/p
 ```
 This simulates input/output wiring to the pinned implementation offline; it is
 not a replacement for the hosted composite-action download/provenance smoke.
+
+### Build and test an image locally
+
+After reviewing a new Lucash release, update `image-lock.json` archive SHA-256 pins and the Dockerfile's checker version/revision labels along with the wrapper lock. The prepare script checks the published tag, pinned archive digests and signed upstream provenance, and reads scanner sources at the exact locked commit. It refuses stale build input directories; use a fresh checkout or remove only the generated `.image-inputs` after inspection. It needs authenticated `gh` for verification but no write privileges. Build and smoke the exact image:
+
+```bash
+python3 -B scripts/prepare_image.py
+# Run separately for linux/amd64 and linux/arm64 on compatible Docker runners.
+docker build --platform linux/arm64 -t lucash-ci:test .
+python3 -B scripts/smoke_image.py lucash-ci:test
+```
+
+The image builds on both native architecture runners in CI. Before enabling publishing, restrict creation of `v*` tags to the approved release owner/bot and block updates/deletions via repository rules. A protected semver release tag can publish the exact tested architecture artifacts, attest their combined manifest and promote its digest to the release tag without rebuilding. No PR publishes. The first GHCR package starts private even if this repository is public; a maintainer must explicitly set this specific package to public and verify anonymous pulls of both platform manifests before documenting or pinning its digest in consumers. Never overwrite the release image tag; consumers should use the immutable manifest digest.

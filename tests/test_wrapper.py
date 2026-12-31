@@ -17,7 +17,7 @@ class WrapperTests(unittest.TestCase):
     def setUp(self):
         self.metadata = yaml.safe_load((ROOT / "action.yml").read_text())
         self.lock = json.loads((ROOT / "upstream-lock.json").read_text())
-        self.step, = self.metadata["runs"]["steps"]
+        self.step, self.image_step = self.metadata["runs"]["steps"]
 
     def test_marketplace_metadata_and_single_entrypoint(self):
         self.assertEqual("Lucash shell static analysis", self.metadata["name"])
@@ -31,11 +31,16 @@ class WrapperTests(unittest.TestCase):
 
     def test_all_inputs_forwarded_without_shell_interpolation(self):
         expected = {"version", "lsc-path", "exclude", "working-directory", "verify", "shellcheck", "level"}
-        self.assertEqual(expected, set(self.metadata["inputs"]))
+        self.assertEqual(expected | {"image"}, set(self.metadata["inputs"]))
         self.assertEqual(expected, set(self.step["with"]))
         for key in expected:
             self.assertEqual("${{ inputs." + key + " }}", self.step["with"][key])
         self.assertNotIn("run", self.step)
+        self.assertEqual("${{ inputs.image == '' }}", self.step["if"])
+        self.assertEqual("${{ inputs.image != '' }}", self.image_step["if"])
+        self.assertEqual("", self.metadata["inputs"]["image"]["default"])
+        self.assertEqual("${{ inputs.image }}", self.image_step["env"]["AUDIT_IMAGE"])
+        self.assertEqual('python3 -B "$GITHUB_ACTION_PATH/scripts/run_image.py"', self.image_step["run"])
         self.assertEqual("false", self.metadata["inputs"]["verify"]["default"])
         self.assertEqual("false", self.metadata["inputs"]["shellcheck"]["default"])
         self.assertEqual("basic", self.metadata["inputs"]["level"]["default"])
